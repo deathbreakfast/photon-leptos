@@ -66,13 +66,14 @@ pub struct SyncedResourceOpts {
 
     /// Optional Photon subscribe key, sent as `?key=` on the WebSocket URL.
     ///
-    /// The server enforces auth + key policy (see `photon_axum::resolve_subscribe_key`):
+    /// The server enforces auth + key policy (see `photon_axum::resolve_route_key`):
     /// - `auth = "none"` + key → subscribe with that key
-    /// - `auth = "user"` without key → subscribe with the session user key
-    /// - `auth = "user"` + key → key must match the session user key
+    /// - `auth = "user"` → `None` subscribes to the whole topic, a key to that key; the
+    ///   topic's gates decide what this user receives
+    /// - `auth = "user", key = "self"` → `None` uses the session user key; a key must match it
     ///
     /// **`None`:** when `auth = "none"`, omit `?key=` for broadcast, or set a
     /// client-selected key for optional partition scoping. Prefer `auth = "user"`
-    /// for authenticated per-user topics.
+    /// for anything that needs a permission check.
     pub key_filter: Option<String>,
 }

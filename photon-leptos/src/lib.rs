@@ -16,10 +16,11 @@
 //! - **Replace and Append** — Updates UI from the WebSocket payload (replace) or
 //!   appends to a live list (append) when refetch is the wrong fit.
 //!   [Get started](#replace-and-append)
-//! - **User-auth WebSocket** — Scopes subscribe routes to the authenticated user when
-//!   the browser opens the socket. [Get started](#user-auth-ws)
+//! - **User-auth WebSocket** — Runs subscribe routes as the signed-in user, with per-topic
+//!   gates deciding what each socket receives. [Get started](#user-auth-ws)
 //! - **Shared subscription** — Shares one WebSocket path across multiple resources or
-//!   effects with status and error signals. [Get started](#shared-subscription)
+//!   effects with status and error signals, optionally page-wide with a runtime key.
+//!   [Get started](#shared-subscription)
 //!
 //! ## Synced refetch
 //!
@@ -194,41 +195,69 @@
 //!
 //! ## User-auth WS
 //!
-//! User-auth WebSocket scopes inventory subscribe routes to the signed-in user so
-//! browsers only receive events for that principal. Set `auth = "user"` on `#[synced]`
-//! and pass a host extractor into `ws_router` at boot; when the request opens the
-//! WebSocket, PhotonUserExtractor resolves the user id for key policy.
+//! User-auth WebSocket routes run as the signed-in user. Set `auth = "user"` on `#[synced]`
+//! and pass a host extractor into `ws_router` at boot; when the request opens the WebSocket,
+//! [`PhotonUserExtractor`](photon_axum::PhotonUserExtractor) supplies the user id and the
+//! user's actor. What the socket receives depends on the key mode and the topic's gates:
+//!
+//! | Route | Socket receives |
+//! |-------|-----------------|
+//! | `auth = "user", key = "self"` | events keyed to the user's own id (inbox; no gate needed) |
+//! | `auth = "user"` | events on the whole topic, or the client's `?key=`, that the topic's [`delivery_gate`] allows for this user |
+//!
+//! A [`subscribe_gate`] can also refuse the upgrade, for example when the user isn't a
+//! member of the room named by the key. Gates run as the subscriber's actor, never a system
+//! actor. A user route without `key = "self"` and without a delivery gate refuses to mount.
+//! Background: [ADR-001](https://github.com/unified-field-dev/photon-leptos/blob/main/docs/adr/001-gated-live-updates.md).
 //!
 //! ### Prerequisites
 //!
 //! - Host auth type implements [`PhotonUserExtractor`](photon_axum::PhotonUserExtractor)
-//!   and `FromRequestParts` for app state.
+//!   (`user_key()`, and `actor()` returning the session's own actor) and `FromRequestParts`
+//!   for app state.
 //! - Synced routes declare `auth = "user"`; boot uses `ws_router::<S, YourAuth>`.
+//! - Publishers use `publish_on_as(&photon, &actor)` so gates can see who made a change.
 //!
 //! ### Call sequence
 //!
 //! ```rust,ignore
-//! use photon_leptos::synced;
-//! use photon_axum::{PhotonUserExtractor, ws_router};
+//! use photon_leptos::{delivery_gate, synced};
+//! use photon_leptos::server::{Event, PhotonUserExtractor, WsActor, ws_router};
 //!
+//! // Inbox: unchanged per-user scoping.
 //! #[server]
-//! #[synced(
-//!     topic = "inbox.updated",
-//!     ws = "/ws/inbox",
-//!     strategy = "refetch",
-//!     auth = "user",
-//! )]
+//! #[synced(topic = "inbox.updated", ws = "/ws/inbox", auth = "user", key = "self")]
 //! pub async fn list_inbox() -> Result<Vec<Msg>, ServerFnError> {
 //!     Ok(load_inbox().await?)
+//! }
+//!
+//! // Shared records: every viewer who may read the task gets the change.
+//! #[server]
+//! #[synced(topic = "tasks.changed", ws = "/ws/tasks", auth = "user")]
+//! pub async fn get_task(id: String) -> Result<Task, ServerFnError> {
+//!     Ok(load_task(&id).await?)
+//! }
+//!
+//! #[cfg(feature = "ssr")]
+//! #[delivery_gate(topic = "tasks.changed")]
+//! async fn can_read_task(actor: &SessionActor, event: &Event) -> bool {
+//!     let Some(task_id) = event.topic_key.as_deref() else { return false };
+//!     tasks::can_read(actor, task_id).await.unwrap_or(false)
+//! }
+//!
+//! impl PhotonUserExtractor for YourSession {
+//!     fn user_key(&self) -> Option<String> { self.user_id.clone() }
+//!     fn actor(&self) -> Option<WsActor> { self.actor.clone().map(WsActor::new) }
 //! }
 //!
 //! // At host boot — YourSession: PhotonUserExtractor + FromRequestParts<AppState>
 //! let app = ws_router::<AppState, YourSession>(app);
 //! ```
 //!
-//! Observable outcome: user-auth routes reject unauthenticated upgrades and bind
-//! subscribe keys via `PhotonUserExtractor`. See `examples/secure-refetch-host`.
-//! Next: [Mount WS routes](#boot-ws-routes) Origin allowlist still applies.
+//! Observable outcome: signed-out upgrades get 401, refused keys 403, and each socket only
+//! receives frames its gate allows. See `examples/quickstart-gated` and
+//! `examples/secure-refetch-host`. Next: [Mount WS routes](#boot-ws-routes) Origin allowlist
+//! still applies.
 //!
 //! ## Shared subscription
 //!
@@ -267,6 +296,19 @@
 //!
 //! Observable outcome: `trigger` bumps on each event and `status` reflects
 //! [`WsConnectionStatus`]. Lower-level variant: [`subscribe_ws`] → [`PhotonWsHandle`].
+//!
+//! For a page whose key changes at runtime (the selected record), or where several
+//! components should share one socket, call [`provide_photon_subscription`] once and
+//! [`use_photon_subscription`] below it. The socket reconnects when the key signal changes,
+//! and every reconnect bumps `trigger` once so dependent resources refetch:
+//!
+//! ```rust,ignore
+//! let selected: Memo<Option<String>> = /* from the route */;
+//! provide_photon_subscription("/ws/tasks", selected.into());
+//! // In any child component:
+//! let sub = use_photon_subscription().expect("provided by the page");
+//! let task = Resource::new(move || (selected.get(), sub.trigger.get()), /* … */);
+//! ```
 //!
 //! ## Architecture
 //!
@@ -489,11 +531,16 @@
 
 mod error;
 mod opts;
+mod subscription;
 mod ws_url;
 
 pub use error::PhotonLeptosError;
 pub use opts::{SyncStrategy, SyncedResourceOpts};
-pub use photon_leptos_macros::synced;
+pub use photon_leptos_macros::{delivery_gate, subscribe_gate, synced};
+pub use subscription::{
+    provide_photon_subscription, use_photon_subscription, use_topic_subscription_keyed,
+    PhotonSubscription, WsConnectionStatus,
+};
 pub use ws_url::{ws_url_log_fields, ws_url_with_key};
 
 cfg_if::cfg_if! {
@@ -501,7 +548,7 @@ cfg_if::cfg_if! {
         mod client;
         pub use client::{
             subscribe_ws, synced_resource, synced_resource_append, synced_resource_replace_result,
-            use_topic_subscription, PhotonSubscription, PhotonWsHandle, WsConnectionStatus,
+            use_topic_subscription, PhotonWsHandle,
         };
     }
 }

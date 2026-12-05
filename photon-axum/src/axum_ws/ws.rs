@@ -1,7 +1,12 @@
 //! WebSocket endpoint that subscribes to Photon and forwards events to clients.
 //!
-//! Each message is a JSON-serialized Photon [`photon_backend::Event`] envelope.
-//! Clients parse `payload_json` (see photon-leptos client helpers).
+//! Each message is a JSON Photon [`photon_backend::Event`] envelope without `actor_json`:
+//! `event_id`, `topic_name`, `topic_key`, `seq`, `payload_json`, `created_at`. The publisher's
+//! actor stays on the server, where delivery gates can read it. Clients parse `payload_json`
+//! (see photon-leptos client helpers).
+//!
+//! [`synced_ws_handler_gated`] adds a per-socket [`DeliveryCheck`]: each event is checked as
+//! the subscriber before its frame is sent, and a denied event is skipped for that socket only.
 //!
 //! ## Fanout modes
 //!
@@ -46,9 +51,34 @@ use axum::response::IntoResponse;
 use futures::{SinkExt, StreamExt};
 
 use photon_backend::instrumentation::log_ops;
+use photon_backend::Event;
 use photon_runtime::Photon;
+use serde::ser::{Serialize, SerializeStruct, Serializer};
 
+use super::gates::DeliveryCheck;
 use super::hub::WsBroadcastHub;
+
+/// Serializes an [`Event`] for browsers: every field except `actor_json`.
+struct BrowserFrame<'a>(&'a Event);
+
+impl Serialize for BrowserFrame<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let ev = self.0;
+        let mut st = serializer.serialize_struct("Event", 6)?;
+        st.serialize_field("event_id", &ev.event_id)?;
+        st.serialize_field("topic_name", &ev.topic_name)?;
+        st.serialize_field("topic_key", &ev.topic_key)?;
+        st.serialize_field("seq", &ev.seq)?;
+        st.serialize_field("payload_json", &ev.payload_json)?;
+        st.serialize_field("created_at", &ev.created_at)?;
+        st.end()
+    }
+}
+
+/// JSON text sent to browsers for `event` (no `actor_json`).
+pub(crate) fn browser_frame_json(event: &Event) -> serde_json::Result<String> {
+    serde_json::to_string(&BrowserFrame(event))
+}
 
 /// How WebSocket handlers obtain and share Photon subscribe pipelines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -173,12 +203,46 @@ pub async fn synced_ws_handler(
     hub: Option<Arc<WsBroadcastHub>>,
     config: SyncedWsConfig,
 ) -> axum::response::Response {
+    upgrade(ws, photon, hub, config, None)
+}
+
+/// Like [`synced_ws_handler`], but runs `delivery` before each frame is sent to this socket.
+///
+/// Events the check denies (or that time out, see
+/// [`GATE_TIMEOUT`](super::gates::GATE_TIMEOUT)) are skipped for this socket only. Works in
+/// both fanout modes; with [`WsFanoutMode::BroadcastHub`] the group still subscribes and
+/// serializes once, and each member checks its own copy.
+pub async fn synced_ws_handler_gated(
+    ws: WebSocketUpgrade,
+    photon: Arc<Photon>,
+    hub: Option<Arc<WsBroadcastHub>>,
+    config: SyncedWsConfig,
+    delivery: DeliveryCheck,
+) -> axum::response::Response {
+    upgrade(ws, photon, hub, config, Some(delivery))
+}
+
+fn upgrade(
+    ws: WebSocketUpgrade,
+    photon: Arc<Photon>,
+    hub: Option<Arc<WsBroadcastHub>>,
+    config: SyncedWsConfig,
+    delivery: Option<DeliveryCheck>,
+) -> axum::response::Response {
     if matches!(config.fanout, WsFanoutMode::BroadcastHub) && hub.is_none() {
         let msg = FanoutConfigError::HubRequiredButMissing.to_string();
         log_ops("axum_ws", "hub_missing", &msg, &config.topic, "", "");
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, msg).into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, photon, hub, config))
+    ws.on_upgrade(move |socket| handle_socket(socket, photon, hub, config, delivery))
+}
+
+/// Whether `delivery` (if any) lets this socket see `event`.
+async fn delivery_allows(delivery: Option<&DeliveryCheck>, event: &Event) -> bool {
+    match delivery {
+        Some(check) => check.allows(event).await,
+        None => true,
+    }
 }
 
 async fn handle_socket(
@@ -186,6 +250,7 @@ async fn handle_socket(
     photon: Arc<Photon>,
     hub: Option<Arc<WsBroadcastHub>>,
     config: SyncedWsConfig,
+    delivery: Option<DeliveryCheck>,
 ) {
     let key_filter = config.key_filter.clone();
     let topic = config.topic.clone();
@@ -205,7 +270,7 @@ async fn handle_socket(
             );
             return;
         };
-        handle_socket_hub(socket, photon, hub, topic, key_filter).await;
+        handle_socket_hub(socket, photon, hub, topic, key_filter, delivery).await;
         return;
     }
 
@@ -216,7 +281,8 @@ async fn handle_socket(
         tokio::select! {
             ev = stream.next() => {
                 match ev {
-                    Some(Ok(event)) => match serde_json::to_string(&event) {
+                    Some(Ok(event)) if !delivery_allows(delivery.as_ref(), &event).await => {}
+                    Some(Ok(event)) => match browser_frame_json(&event) {
                         Ok(json) => {
                             if sink.send(Message::Text(json.into())).await.is_err() {
                                 log_ops(
@@ -292,17 +358,19 @@ async fn handle_socket_hub(
     hub: Arc<WsBroadcastHub>,
     topic: String,
     key_filter: Option<String>,
+    delivery: Option<DeliveryCheck>,
 ) {
     let (mut sink, mut client_rx) = socket.split();
     let mut sub = hub.join(photon, topic.clone(), key_filter);
 
     loop {
         tokio::select! {
-            json = sub.rx.recv() => {
-                match json {
-                    Some(json) => {
+            frame = sub.rx.recv() => {
+                match frame {
+                    Some(frame) if !delivery_allows(delivery.as_ref(), frame.event()).await => {}
+                    Some(frame) => {
                         if sink
-                            .send(Message::Text(json.as_ref().to_owned().into()))
+                            .send(Message::Text(frame.json().to_owned().into()))
                             .await
                             .is_err()
                         {
@@ -349,4 +417,40 @@ async fn handle_socket_hub(
     );
 
     let _ = SinkExt::close(&mut sink).await;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn event() -> Event {
+        Event {
+            event_id: "e-1".into(),
+            topic_name: "t".into(),
+            topic_key: Some("k".into()),
+            seq: 3,
+            actor_json: serde_json::json!({"User": {"id": "secret-user"}}),
+            payload_json: serde_json::json!({"note": "hi"}),
+            created_at: chrono_now(),
+        }
+    }
+
+    fn chrono_now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp")
+    }
+
+    #[test]
+    fn browser_frame_drops_actor_json_and_keeps_the_rest() {
+        let json = browser_frame_json(&event()).unwrap();
+        assert!(!json.contains("actor_json"), "{json}");
+        assert!(!json.contains("secret-user"), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["event_id"], "e-1");
+        assert_eq!(value["topic_name"], "t");
+        assert_eq!(value["topic_key"], "k");
+        assert_eq!(value["seq"], 3);
+        assert_eq!(value["payload_json"]["note"], "hi");
+        assert!(value["created_at"].is_string());
+    }
 }

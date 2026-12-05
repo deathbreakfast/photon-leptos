@@ -1,7 +1,9 @@
 //! Process-local broadcast hub for WebSocket fanout.
 //!
 //! One Photon `subscribe` + one JSON serialize per `(topic, key_filter)` group,
-//! then fan-out of shared `Arc<str>` frames to per-socket bounded queues.
+//! then fan-out of shared [`HubFrame`]s to per-socket bounded queues. Each socket runs its
+//! own delivery gate (if any) on the frame's event before sending, so the shared reader
+//! never waits on one subscriber's permission check.
 //! Distinct key filters remain separate groups — hub gains collapse as
 //! cardinality approaches connection count.
 //!
@@ -10,20 +12,78 @@
 //! created under the same `(topic, key_filter)`.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use photon_backend::instrumentation::log_ops;
+use photon_backend::Event;
 use photon_runtime::Photon;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 
+use super::ws::browser_frame_json;
 use super::ws_query::sanitize_key_for_ops_log;
 
 /// Default per-socket queue depth before a slow client is disconnected.
 pub const HUB_QUEUE_CAPACITY: usize = 64;
+
+/// One event as fanned out by the hub: the browser JSON (serialized once per group) and the
+/// event it came from, for per-socket delivery gates.
+///
+/// Derefs to the JSON text. The JSON never contains the publisher's `actor_json`.
+#[derive(Clone)]
+pub struct HubFrame {
+    json: Arc<str>,
+    event: Arc<Event>,
+}
+
+impl HubFrame {
+    /// Browser frame text.
+    #[must_use]
+    pub fn json(&self) -> &str {
+        &self.json
+    }
+
+    /// The event this frame was built from (includes the publisher's `actor_json`; server
+    /// side only).
+    #[must_use]
+    pub fn event(&self) -> &Event {
+        &self.event
+    }
+}
+
+impl Deref for HubFrame {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.json
+    }
+}
+
+impl AsRef<str> for HubFrame {
+    fn as_ref(&self) -> &str {
+        &self.json
+    }
+}
+
+impl fmt::Display for HubFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.json)
+    }
+}
+
+impl fmt::Debug for HubFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubFrame")
+            .field("topic", &self.event.topic_name)
+            .field("seq", &self.event.seq)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 struct GroupKey {
@@ -33,7 +93,7 @@ struct GroupKey {
 
 struct Member {
     id: u64,
-    tx: mpsc::Sender<Arc<str>>,
+    tx: mpsc::Sender<HubFrame>,
 }
 
 struct Group {
@@ -64,8 +124,8 @@ impl std::fmt::Debug for WsBroadcastHub {
 
 /// Live membership in a hub group; dropping leaves the group.
 pub struct HubSubscription {
-    /// Frames from the shared group reader (pre-serialized JSON text).
-    pub rx: mpsc::Receiver<Arc<str>>,
+    /// Frames from the shared group reader (pre-serialized JSON text plus the event).
+    pub rx: mpsc::Receiver<HubFrame>,
     hub: Arc<WsBroadcastHub>,
     key: GroupKey,
     member_id: u64,
@@ -282,8 +342,11 @@ async fn run_group_reader(
     while let Some(ev) = stream.next().await {
         match ev {
             Ok(event) => {
-                let json = match serde_json::to_string(&event) {
-                    Ok(s) => Arc::<str>::from(s),
+                let frame = match browser_frame_json(&event) {
+                    Ok(s) => HubFrame {
+                        json: Arc::from(s),
+                        event: Arc::new(event),
+                    },
                     Err(e) => {
                         log_ops(
                             "axum_ws_hub",
@@ -315,7 +378,7 @@ async fn run_group_reader(
 
                 let mut drop_ids = Vec::new();
                 for (id, tx) in &senders {
-                    match tx.try_send(Arc::clone(&json)) {
+                    match tx.try_send(frame.clone()) {
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
                             let sub =

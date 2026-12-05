@@ -35,7 +35,7 @@ Axum WebSocket integration for Photon browser clients — boot-time route regist
    // app = ws_router::<AppState, YourAuth>(app);
    ```
 
-4. **Auth modes** — macro attribute `auth = "none"` vs `auth = "user"` selects [`WsAuthMode`](src/axum_ws/descriptor.rs). `none` allows an optional client `?key=`; `user` routes call `auth.user_key()` for partition filtering. Key-mismatch responses use a generic 403 body (raw keys are not reflected).
+4. **Auth modes** — macro attribute `auth = "none"` vs `auth = "user"` selects [`WsAuthMode`](src/axum_ws/descriptor.rs). `none` allows an optional client `?key=`. `user` routes need a signed-in socket: with `key = "self"` ([`WsKeyMode::SelfUser`](src/axum_ws/descriptor.rs)) the key is forced to `auth.user_key()`; without it the client picks the key (or none) and the socket carries `auth.actor()`, which the topic's [gates](src/axum_ws/gates.rs) check before the upgrade and before every frame. A user route without `key = "self"` and without a delivery gate refuses to mount ([`WsRouteError`](src/axum_ws/routes.rs)). Key-mismatch responses use a generic 403 body (raw keys are not reflected). Browser frames omit the publisher's `actor_json`.
 
 5. **Origin and keys** — override [`HasPhoton::allow_ws_origin`](src/axum_ws/state.rs) for cookie-authenticated deployments (default denies every Origin). Subscribe keys must be valid UTF-8 after percent-decode, must not contain control characters (`\0`, `\r`, `\n`, …), and are capped at [`MAX_KEY_LEN`](src/axum_ws/ws_query.rs) (256 bytes); malformed encodings are rejected.
 
@@ -45,15 +45,19 @@ Axum WebSocket integration for Photon browser clients — boot-time route regist
 
 | Symbol | Role |
 |--------|------|
-| [`ws_router`](src/lib.rs) | Discover inventory routes and mount GET handlers |
-| [`apply_ws_routes`](src/axum_ws/routes.rs) | Lower-level route registration |
+| [`ws_router`](src/lib.rs) / [`try_ws_router`](src/lib.rs) | Discover inventory routes and gates, check them, mount GET handlers (panics / returns [`WsRouteError`](src/axum_ws/routes.rs)) |
+| [`apply_ws_routes`](src/axum_ws/routes.rs) / [`try_apply_ws_routes`](src/axum_ws/routes.rs) | Lower-level route registration |
+| [`user_ws_upgrade`](src/axum_ws/routes.rs) | Full `auth = "user"` upgrade (sign-in, key, gates) for manual routes |
+| [`SubscribeGateDescriptor`](src/axum_ws/gates.rs) / [`DeliveryGateDescriptor`](src/axum_ws/gates.rs) | Per-topic gates (built by the `photon-leptos` gate macros) |
+| [`synced_ws_handler_gated`](src/axum_ws/ws.rs) / [`DeliveryCheck`](src/axum_ws/gates.rs) | Manual handler with a per-socket delivery gate |
+| [`WsActor`](src/axum_ws/auth.rs) | Opaque subscriber actor passed to gates |
 | [`synced_ws_handler`](src/axum_ws/ws.rs) | Manual per-topic handler if not using inventory |
 | [`SyncedWsConfig`](src/axum_ws/ws.rs) / [`try_new`](src/axum_ws/ws.rs) | Topic + key + fanout config |
 | [`WsFanoutMode`](src/axum_ws/ws.rs) | `PerSubscribe` (default) or `BroadcastHub` |
 | [`FanoutConfigError`](src/axum_ws/ws.rs) | Invalid env value or hub required but missing |
 | [`WsBroadcastHub`](src/axum_ws/hub.rs) | Process-local shared subscribe + serialize fanout |
 | [`HasPhoton`](src/axum_ws/state.rs) | Photon + optional hub + Origin policy |
-| [`PhotonUserExtractor`](src/axum_ws/auth.rs) | Host auth trait for `auth = "user"` |
+| [`PhotonUserExtractor`](src/axum_ws/auth.rs) | Host auth trait for `auth = "user"`: `user_key()` and `actor()` |
 | [`HeadlessWsAuth`](src/axum_ws/auth.rs) | No-op auth for demos and headless servers |
 | [`KeyResolveError`](src/axum_ws/key_resolve.rs) | Auth/key failures; [`client_message`](src/axum_ws/key_resolve.rs) for HTTP bodies |
 

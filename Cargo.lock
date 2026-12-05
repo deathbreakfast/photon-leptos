@@ -1988,6 +1988,7 @@ name = "photon-axum"
 version = "0.1.3"
 dependencies = [
  "axum",
+ "chrono",
  "futures",
  "photon-backend",
  "photon-runtime",
@@ -2320,6 +2321,33 @@ dependencies = [
  "syn 2.0.119",
  "version_check",
  "yansi",
+]
+
+[[package]]
+name = "quickstart-gated"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "cfg-if",
+ "console_error_panic_hook",
+ "futures",
+ "getrandom 0.2.17",
+ "leptos",
+ "leptos_axum",
+ "leptos_router",
+ "photon-axum",
+ "photon-leptos",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "tracing-wasm",
+ "uf-photon",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

@@ -63,7 +63,8 @@ pub async fn counter_get() -> Result<u64, ServerFnError> {
 #[synced(
     topic = "demo.counter.keyed.updated",
     ws = "/ws/counter-auth",
-    auth = "user"
+    auth = "user",
+    key = "self"
 )]
 pub async fn counter_get_auth() -> Result<u64, ServerFnError> {
     #[cfg(feature = "ssr")]
