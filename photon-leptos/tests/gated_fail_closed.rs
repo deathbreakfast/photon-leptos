@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use axum::Router;
+use leptos::prelude::Update;
 use photon::Photon;
 use photon_leptos::server::{try_ws_router, HasPhoton, HeadlessWsAuth, WsRouteError};
 use photon_leptos::synced;

@@ -14,6 +14,7 @@ use axum::http::request::Parts;
 use axum::Router;
 use futures::StreamExt;
 use http::StatusCode;
+use leptos::prelude::Update;
 use photon::Photon;
 use photon_leptos::server::{
     try_ws_router, Event, HasPhoton, PhotonUserExtractor, WsActor, WsBroadcastHub,
