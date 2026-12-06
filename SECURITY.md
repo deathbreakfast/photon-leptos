@@ -50,7 +50,8 @@ Forbidden Origin upgrades return **403** with a stable message (keys are not ech
 
 | Check | How |
 |-------|-----|
-| `auth = "user"` routes | Implement `PhotonUserExtractor` from trusted session/JWT context |
+| `auth = "user"` routes | Implement `PhotonUserExtractor` from trusted session/JWT context; `actor()` returns the session's own actor, never an elevated one |
+| Gates | Every `auth = "user"` route without `key = "self"` needs a delivery gate (enforced at boot); gates must deny on error |
 | Cookie flags | `Secure`, `HttpOnly`, `SameSite` on session cookies |
 | CSRF | Protect state-changing server functions; Origin alone is not a full CSRF strategy |
 | Key policy | Subscribe keys are UTF-8, max 256 bytes after percent-decode, no control characters; mismatch responses do not echo raw keys |

@@ -69,12 +69,13 @@ pub async fn counter_get() -> Result<u64, ServerFnError> {
     }
 }
 
-/// Auth-scoped keyed read (`auth = "user"`, key from session cookie).
+/// Auth-scoped keyed read (`auth = "user", key = "self"`, key from session cookie).
 #[server]
 #[synced(
     topic = "counter.keyed.updated",
     ws = "/ws/counter-auth",
-    auth = "user"
+    auth = "user",
+    key = "self"
 )]
 pub async fn counter_get_auth_user() -> Result<u64, ServerFnError> {
     #[cfg(feature = "ssr")]
@@ -120,12 +121,13 @@ pub async fn counter_get_keyed() -> Result<u64, ServerFnError> {
     }
 }
 
-/// Auth + client key combination route (`auth = "user"` + client `?key=`).
+/// Auth + client key combination route (`auth = "user", key = "self"` + client `?key=`).
 #[server]
 #[synced(
     topic = "counter.keyed.updated",
     ws = "/ws/counter-auth-key",
-    auth = "user"
+    auth = "user",
+    key = "self"
 )]
 pub async fn counter_get_auth_key() -> Result<u64, ServerFnError> {
     #[cfg(feature = "ssr")]

@@ -28,7 +28,22 @@ cargo leptos watch --split --project quickstart-refetch
 
 **Success:** Increment bumps the counter over WS; Status → `Open`; Close → `Closed`. Auth alice vs bob (and key room-1 vs room-2) stay isolated.
 
-**Next step:** [`secure-refetch-host`](#2-secure-refetch-host--origin--session).
+**Next step:** [`quickstart-gated`](#1b-quickstart-gated--delivery-gate), then [`secure-refetch-host`](#2-secure-refetch-host--origin--session).
+
+---
+
+### 1b. `quickstart-gated` — delivery gate
+
+**Teaches:** an `auth = "user"` route over a whole topic, `PhotonUserExtractor::actor`, `#[photon_leptos::delivery_gate]`, and `provide_photon_subscription`.
+
+```bash
+cargo leptos watch --split --project quickstart-gated
+# open http://127.0.0.1:3024/?user=alice and http://127.0.0.1:3024/?user=bob
+```
+
+**Open first:** [`quickstart-gated/src/notes.rs`](quickstart-gated/src/notes.rs)
+
+**Success:** sharing a note with bob updates only bob's tab. Removing the gate makes `try_ws_router` refuse to start.
 
 ---
 
@@ -90,6 +105,7 @@ cargo leptos watch --split --project brokered-live-ui
 | Example | Port | Command |
 |---------|------|---------|
 | `quickstart-refetch` | 3020 | `cargo leptos watch --split --project quickstart-refetch` |
+| `quickstart-gated` | 3024 | `cargo leptos watch --split --project quickstart-gated` |
 | `secure-refetch-host` | 3021 | `cargo leptos watch --split --project secure-refetch-host` |
 | `replace-and-append-demo` | 3022 | `cargo leptos watch --split --project replace-and-append-demo` |
 | `brokered-live-ui` | 3023 | `cargo leptos watch --split --project brokered-live-ui` |
@@ -98,6 +114,7 @@ Compile-check (no WASM / no browser):
 
 ```bash
 cargo check -p quickstart-refetch --features ssr
+cargo check -p quickstart-gated --features ssr
 cargo check -p secure-refetch-host --features ssr
 cargo check -p replace-and-append-demo --features ssr
 cargo check -p brokered-live-ui --features ssr

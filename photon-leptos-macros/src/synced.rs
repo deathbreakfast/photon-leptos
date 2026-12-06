@@ -26,12 +26,16 @@ struct SyncedAttrs {
     strategy: Option<syn::LitStr>,
 
     /// Static Photon subscribe key sent as `?key=` from generated client helpers.
+    ///
+    /// `"self"` is reserved: with `auth = "user"` it forces the key to the signed-in user's
+    /// `PhotonUserExtractor::user_key` (per-user inbox) and the client sends no `?key=`.
     #[darling(default)]
     key: Option<syn::LitStr>,
 
     /// Auth scoping mode for the generated server handler.
     /// - `"none"` (default): broadcast, or keyed when client sends `?key=`
-    /// - `"user"`: key from host `PhotonUserExtractor` (optional matching `?key=`)
+    /// - `"user"`: authenticated socket carrying the user's actor; the topic's gates decide
+    ///   what it sees. Add `key = "self"` for the per-user inbox policy.
     #[darling(default)]
     auth: Option<syn::LitStr>,
 }
@@ -143,9 +147,31 @@ pub fn synced_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
         .map(|s| s.value())
         .unwrap_or_else(|| "none".to_string());
 
+    let key_is_self = synced_attrs
+        .key
+        .as_ref()
+        .is_some_and(|k| k.value() == "self");
+    if key_is_self && auth_str != "user" {
+        if let Some(key) = &synced_attrs.key {
+            return syn::Error::new_spanned(
+                key,
+                "key = \"self\" requires auth = \"user\" (it forces the key to the signed-in user)",
+            )
+            .to_compile_error()
+            .into();
+        }
+    }
+
     let key_filter = match &synced_attrs.key {
+        Some(_) if key_is_self => quote! { None },
         Some(k) => quote! { Some(#k.to_string()) },
         None => quote! { None },
+    };
+
+    let key_mode_variant = if key_is_self {
+        quote! { photon_leptos::server::WsKeyMode::SelfUser }
+    } else {
+        quote! { photon_leptos::server::WsKeyMode::Client }
     };
 
     let return_ty = match &input_fn.sig.output {
@@ -281,6 +307,9 @@ pub fn synced_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
         },
         "user" => quote! {
             /// Manual registration helper (inventory `ws_router` is preferred).
+            ///
+            /// Runs the same checks as `ws_router`: Origin, sign-in, key policy and the topic's
+            /// gates (see `photon_leptos::server::user_ws_upgrade`).
             pub async fn handler<S, Auth>(
                 ws: axum::extract::ws::WebSocketUpgrade,
                 auth: Auth,
@@ -295,40 +324,8 @@ pub fn synced_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
                     + Send
                     + 'static,
             {
-                use axum::response::IntoResponse;
-                if !photon_leptos::server::HasPhoton::allow_ws_origin(
-                    &state,
-                    photon_leptos::server::origin_from_headers(&headers),
-                ) {
-                    return photon_leptos::server::reject_origin();
-                }
-                let client_key = photon_leptos::server::client_key_from_uri(&uri);
-                let user_key = auth.user_key();
-                let key_filter = match photon_leptos::server::resolve_subscribe_key(
-                    photon_leptos::server::WsAuthMode::User,
-                    user_key.as_deref(),
-                    client_key.as_deref(),
-                ) {
-                    Ok(k) => k,
-                    Err(photon_leptos::server::KeyResolveError::MissingUser) => {
-                        return (
-                            axum::http::StatusCode::UNAUTHORIZED,
-                            "auth=user requires an authenticated user key",
-                        )
-                            .into_response();
-                    }
-                    Err(e) => {
-                        return (
-                            axum::http::StatusCode::FORBIDDEN,
-                            e.client_message(),
-                        )
-                            .into_response();
-                    }
-                };
-                let config = photon_leptos::server::SyncedWsConfig::new(#topic_str, key_filter);
-                let photon = photon_leptos::server::HasPhoton::photon_arc(&state);
-                let hub = photon_leptos::server::HasPhoton::ws_hub(&state);
-                photon_leptos::server::synced_ws_handler(ws, photon, hub, config).await
+                photon_leptos::server::user_ws_upgrade(ws, auth, state, &uri, &headers, &DESCRIPTOR)
+                    .await
             }
         },
         _ => unreachable!(),
@@ -372,16 +369,21 @@ pub fn synced_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
             /// WebSocket endpoint path for this synced resource.
             pub const PATH: &str = #ws_path_str;
 
+            /// Route descriptor submitted to inventory for this synced resource.
+            pub const DESCRIPTOR: photon_leptos::server::WsRouteDescriptor =
+                photon_leptos::server::WsRouteDescriptor::new(
+                    #ws_path_str,
+                    #topic_str,
+                    #auth_mode_variant,
+                )
+                .with_key_mode(#key_mode_variant);
+
             #ws_handler_mod
         }
 
         #[cfg(feature = "ssr")]
         photon_leptos::inventory::submit! {
-            photon_leptos::server::WsRouteDescriptor::new(
-                #ws_path_str,
-                #topic_str,
-                #auth_mode_variant,
-            )
+            #ws_mod_name::DESCRIPTOR
         }
     };
 
