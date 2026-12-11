@@ -1,79 +1,91 @@
 //! Resolve the Photon subscribe `key_filter` from auth mode and optional client key.
 //!
-//! # Policy
+//! # Policy ([`resolve_route_key`])
 //!
-//! | [`WsAuthMode`] | Client `key` (`?key=`) | Result |
-//! |----------------|------------------------|--------|
-//! | [`None`](WsAuthMode::None) | absent | `Ok(None)` — broadcast |
-//! | [`None`](WsAuthMode::None) | present | `Ok(Some(key))` |
-//! | [`User`](WsAuthMode::User) | absent | `Ok(Some(user_key))`, or [`MissingUser`](KeyResolveError::MissingUser) |
-//! | [`User`](WsAuthMode::User) | present | `Ok(Some(key))` if `user_key == key`, else [`KeyMismatch`](KeyResolveError::KeyMismatch) |
+//! | Route | Client `key` (`?key=`) | Result |
+//! |-------|------------------------|--------|
+//! | `auth = "none"` | absent | `Ok(None)` — broadcast |
+//! | `auth = "none"` | present | `Ok(Some(key))` |
+//! | `auth = "user"` | absent | `Ok(None)` — whole topic; the delivery gate filters |
+//! | `auth = "user"` | present | `Ok(Some(key))`; the subscribe gate may still refuse it |
+//! | `auth = "user", key = "self"` | absent | `Ok(Some(user_key))`, or [`MissingUser`](KeyResolveError::MissingUser) |
+//! | `auth = "user", key = "self"` | present | `Ok(Some(key))` if `user_key == key`, else [`KeyMismatch`](KeyResolveError::KeyMismatch) |
+//!
+//! Key resolution only picks the key. Whether an `auth = "user"` socket is signed in at all
+//! (has an actor) is checked by the route before this runs.
 //!
 //! HTTP responses should use [`KeyResolveError::client_message`] so mismatch
 //! bodies never reflect raw key identifiers.
+//!
+//! [`resolve_subscribe_key`] is the older entry point; for [`WsAuthMode::User`] it applies the
+//! `key = "self"` rows.
 //!
 //! # Examples
 //!
 //! Broadcast (`auth = none`, no client key):
 //!
 //! ```
-//! use photon_axum::axum_ws::key_resolve::resolve_subscribe_key;
-//! use photon_axum::{KeyResolveError, WsAuthMode};
+//! use photon_axum::axum_ws::key_resolve::resolve_route_key;
+//! use photon_axum::{WsAuthMode, WsKeyMode};
 //!
-//! let key = resolve_subscribe_key(WsAuthMode::None, None, None).unwrap();
+//! let key = resolve_route_key(WsAuthMode::None, WsKeyMode::Client, None, None).unwrap();
 //! assert_eq!(key, None);
 //! ```
 //!
-//! Key-only (`auth = none` + client key):
+//! Topic-wide authenticated subscription (`auth = user`, no client key):
 //!
 //! ```
-//! use photon_axum::axum_ws::key_resolve::resolve_subscribe_key;
-//! use photon_axum::WsAuthMode;
+//! use photon_axum::axum_ws::key_resolve::resolve_route_key;
+//! use photon_axum::{WsAuthMode, WsKeyMode};
 //!
-//! let key = resolve_subscribe_key(
-//!     WsAuthMode::None,
-//!     None,
-//!     Some("room-42"),
-//! ).unwrap();
-//! assert_eq!(key.as_deref(), Some("room-42"));
+//! let key = resolve_route_key(WsAuthMode::User, WsKeyMode::Client, Some("1234"), None).unwrap();
+//! assert_eq!(key, None);
 //! ```
 //!
-//! Auth-only (`auth = user`, no client key):
+//! Runtime key picked by the client (`auth = user`):
 //!
 //! ```
-//! use photon_axum::axum_ws::key_resolve::resolve_subscribe_key;
-//! use photon_axum::WsAuthMode;
+//! use photon_axum::axum_ws::key_resolve::resolve_route_key;
+//! use photon_axum::{WsAuthMode, WsKeyMode};
 //!
-//! let key = resolve_subscribe_key(
+//! let key = resolve_route_key(
 //!     WsAuthMode::User,
+//!     WsKeyMode::Client,
 //!     Some("1234"),
-//!     None,
-//! ).unwrap();
+//!     Some("task-42"),
+//! )
+//! .unwrap();
+//! assert_eq!(key.as_deref(), Some("task-42"));
+//! ```
+//!
+//! Per-user inbox (`auth = user, key = "self"`), client key must match:
+//!
+//! ```
+//! use photon_axum::axum_ws::key_resolve::resolve_route_key;
+//! use photon_axum::{KeyResolveError, WsAuthMode, WsKeyMode};
+//!
+//! let key = resolve_route_key(WsAuthMode::User, WsKeyMode::SelfUser, Some("1234"), None).unwrap();
 //! assert_eq!(key.as_deref(), Some("1234"));
-//! ```
 //!
-//! Auth + key must match:
-//!
-//! ```
-//! use photon_axum::axum_ws::key_resolve::resolve_subscribe_key;
-//! use photon_axum::{KeyResolveError, WsAuthMode};
-//!
-//! let err = resolve_subscribe_key(
+//! let err = resolve_route_key(
 //!     WsAuthMode::User,
+//!     WsKeyMode::SelfUser,
 //!     Some("1234"),
 //!     Some("1235"),
-//! ).unwrap_err();
+//! )
+//! .unwrap_err();
 //! assert!(matches!(err, KeyResolveError::KeyMismatch { .. }));
 //! ```
 
 use thiserror::Error;
 
-use super::descriptor::WsAuthMode;
+use super::descriptor::{WsAuthMode, WsKeyMode};
 
 /// Failure resolving a subscribe key for a WebSocket upgrade.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum KeyResolveError {
-    /// `auth = "user"` but the extractor returned no user key.
+    /// `auth = "user"` but the request isn't signed in (no user key for `key = "self"`, or
+    /// no actor for other user routes).
     #[error("auth=user requires an authenticated user key")]
     MissingUser,
     /// Client `?key=` did not equal the authenticated `user_key`.
@@ -99,9 +111,34 @@ impl KeyResolveError {
     }
 }
 
-/// Resolve the Photon `key_filter` for a WS upgrade.
+/// Resolve the Photon `key_filter` for a WS upgrade on a route with `auth_mode` and
+/// `key_mode`.
 ///
 /// See the module-level policy table and examples.
+///
+/// # Errors
+///
+/// Only for [`WsKeyMode::SelfUser`] user routes: [`KeyResolveError::MissingUser`] when
+/// `user_key` is absent or empty, [`KeyResolveError::KeyMismatch`] when the client key differs
+/// from it.
+pub fn resolve_route_key(
+    auth_mode: WsAuthMode,
+    key_mode: WsKeyMode,
+    user_key: Option<&str>,
+    client_key: Option<&str>,
+) -> Result<Option<String>, KeyResolveError> {
+    match (auth_mode, key_mode) {
+        (WsAuthMode::None, _) | (WsAuthMode::User, WsKeyMode::Client) => {
+            Ok(client_key.filter(|k| !k.is_empty()).map(str::to_owned))
+        }
+        (WsAuthMode::User, WsKeyMode::SelfUser) => resolve_user_mode(user_key, client_key),
+    }
+}
+
+/// Resolve the Photon `key_filter` for a WS upgrade (older entry point).
+///
+/// For [`WsAuthMode::User`] this applies the `key = "self"` policy, the only user policy that
+/// existed before gates. New code should call [`resolve_route_key`].
 ///
 /// # Errors
 ///
@@ -116,10 +153,7 @@ pub fn resolve_subscribe_key(
     user_key: Option<&str>,
     client_key: Option<&str>,
 ) -> Result<Option<String>, KeyResolveError> {
-    match auth_mode {
-        WsAuthMode::None => Ok(client_key.filter(|k| !k.is_empty()).map(str::to_owned)),
-        WsAuthMode::User => resolve_user_mode(user_key, client_key),
-    }
+    resolve_route_key(auth_mode, WsKeyMode::SelfUser, user_key, client_key)
 }
 
 fn resolve_user_mode(
@@ -186,6 +220,72 @@ mod tests {
         assert_eq!(
             resolve_subscribe_key(WsAuthMode::User, Some("1234"), Some("1234")).unwrap(),
             Some("1234".into())
+        );
+    }
+
+    fn route(
+        key_mode: WsKeyMode,
+        user: Option<&str>,
+        client: Option<&str>,
+    ) -> Result<Option<String>, KeyResolveError> {
+        resolve_route_key(WsAuthMode::User, key_mode, user, client)
+    }
+
+    #[test]
+    fn user_route_without_client_key_is_topic_wide() {
+        assert_eq!(route(WsKeyMode::Client, Some("1234"), None).unwrap(), None);
+        assert_eq!(
+            route(WsKeyMode::Client, Some("1234"), Some("")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn user_route_takes_any_runtime_key() {
+        assert_eq!(
+            route(WsKeyMode::Client, Some("1234"), Some("task-9")).unwrap(),
+            Some("task-9".into())
+        );
+        // Key choice doesn't need a user key; the route checks the actor separately.
+        assert_eq!(
+            route(WsKeyMode::Client, None, Some("task-9")).unwrap(),
+            Some("task-9".into())
+        );
+    }
+
+    #[test]
+    fn self_key_forces_the_user_key() {
+        assert_eq!(
+            route(WsKeyMode::SelfUser, Some("1234"), None).unwrap(),
+            Some("1234".into())
+        );
+        assert_eq!(
+            route(WsKeyMode::SelfUser, Some("1234"), Some("1234")).unwrap(),
+            Some("1234".into())
+        );
+    }
+
+    #[test]
+    fn self_key_mismatch_and_missing_user_error() {
+        assert!(matches!(
+            route(WsKeyMode::SelfUser, Some("1234"), Some("1235")).unwrap_err(),
+            KeyResolveError::KeyMismatch { .. }
+        ));
+        assert_eq!(
+            route(WsKeyMode::SelfUser, None, None).unwrap_err(),
+            KeyResolveError::MissingUser
+        );
+        assert_eq!(
+            route(WsKeyMode::SelfUser, Some(""), Some("1234")).unwrap_err(),
+            KeyResolveError::MissingUser
+        );
+    }
+
+    #[test]
+    fn none_route_ignores_key_mode() {
+        assert_eq!(
+            resolve_route_key(WsAuthMode::None, WsKeyMode::SelfUser, None, Some("k")).unwrap(),
+            Some("k".into())
         );
     }
 

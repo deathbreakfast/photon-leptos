@@ -26,9 +26,11 @@
 //!
 //! For `auth = "user"` synced routes, pass a host auth type that implements
 //! [`photon_axum::PhotonUserExtractor`] and `axum::extract::FromRequestParts<AppState>` into
-//! `ws_router::<S, Auth>`. When the request upgrades to WebSocket, the extractor
-//! supplies the user id for key policy. Implement the trait on your session or auth
-//! newtype — no product-specific auth crate required.
+//! `ws_router::<S, Auth>`. When the request upgrades to WebSocket, the extractor supplies the
+//! user id (`key = "self"` routes) and the user's actor, which the topic's gates
+//! (`#[photon_leptos::subscribe_gate]` / `#[photon_leptos::delivery_gate]`) check against.
+//! Implement the trait on your session or auth newtype — no product-specific auth crate
+//! required.
 //!
 //! ## Submodules
 //!
@@ -36,10 +38,20 @@
 
 #[cfg(feature = "ssr")]
 pub use photon_axum::{
-    apply_ws_routes, origin_from_headers, reject_origin, resolve_subscribe_key, synced_ws_handler,
-    ws_router, HasPhoton, HeadlessWsAuth, KeyResolveError, PhotonUserExtractor, SyncedWsConfig,
-    WsAuthMode, WsBroadcastHub, WsFanoutMode, WsRouteDescriptor,
+    apply_ws_routes, origin_from_headers, reject_origin, resolve_route_key, resolve_subscribe_key,
+    synced_ws_handler, synced_ws_handler_gated, try_apply_ws_routes, try_ws_router,
+    user_ws_upgrade, validate_ws_routes, ws_router, DeliveryCheck, DeliveryGateDescriptor,
+    DeliveryGateFn, Event, GateFuture, GateRegistry, HasPhoton, HeadlessWsAuth, KeyResolveError,
+    PhotonUserExtractor, SubscribeGateDescriptor, SubscribeGateFn, SyncedWsConfig, TopicGates,
+    WsActor, WsAuthMode, WsBroadcastHub, WsFanoutMode, WsKeyMode, WsRouteDescriptor, WsRouteError,
 };
+
+#[cfg(feature = "ssr")]
+pub use photon_axum::axum_ws::gates::GATE_TIMEOUT;
+
+#[cfg(feature = "ssr")]
+#[doc(hidden)]
+pub use photon_axum::axum_ws::gates::gate_actor_type_mismatch;
 
 #[cfg(feature = "ssr")]
 pub use photon_axum::axum_ws::ws_query::client_key_from_uri;

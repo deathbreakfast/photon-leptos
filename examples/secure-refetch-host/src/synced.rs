@@ -40,7 +40,8 @@ async fn user_from_request() -> Result<String, ServerFnError> {
 #[synced(
     topic = "secure.counter.updated",
     ws = "/ws/secure-counter",
-    auth = "user"
+    auth = "user",
+    key = "self"
 )]
 pub async fn secure_counter_get() -> Result<u64, ServerFnError> {
     #[cfg(feature = "ssr")]

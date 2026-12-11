@@ -78,11 +78,24 @@ sequenceDiagram
 
 Client-initiated writes can also publish the same topic; the diagram highlights the decoupled case where the event source is unrelated to the viewing client.
 
+### Who receives an event
+
+Both ends keep the user's actor. A publish records the publisher's actor with `publish_on_as(&photon, &actor)` (photon). A WebSocket opened on an `auth = "user"` route runs as the subscriber's actor, from `PhotonUserExtractor::actor()`, and per-topic gates decide what it receives:
+
+| Route | Who can connect | What the socket receives |
+|-------|-----------------|--------------------------|
+| `auth = "none"` | anyone (after the Origin check) | every event on the topic, or on the client's `?key=` |
+| `auth = "user", key = "self"` | signed-in users | events keyed to their own user id (inbox) |
+| `auth = "user"` | signed-in users the topic's `#[subscribe_gate]` admits | events the topic's `#[delivery_gate]` lets this user see, checked before each frame |
+
+An `auth = "user"` route without `key = "self"` won't mount unless its topic has a delivery gate. Browser frames never include the publisher's `actor_json`. Design and use cases: [ADR-001](docs/adr/001-gated-live-updates.md).
+
 - **Topic** — typed event on a named stream (`#[photon::topic]` in the photon crate)
 - **Publish** — any server path mutates state, then `.publish()` after commit
 - **Synced read** — `#[photon_leptos::synced]` generates `subscribe_<fn>` + WS inventory entry
 - **Client update** — Refetch bumps a trigger into a Leptos `Resource`; Replace / Append apply payload strategies (see [Status](#status))
-- **Subscription handle** — status / last error / close via `PhotonWsHandle` or `PhotonSubscription`
+- **Gates** — `#[photon_leptos::subscribe_gate]` / `#[photon_leptos::delivery_gate]` check each subscriber's permissions on `auth = "user"` routes
+- **Subscription handle** — status / last error / close via `PhotonWsHandle` or `PhotonSubscription`; `provide_photon_subscription` shares one socket per page and follows a runtime key
 - **Host** — `ws_router` discovers inventory routes and mounts Axum WS handlers
 
 ## Strategies (quick reference)
@@ -99,7 +112,7 @@ Client-initiated writes can also publish the same topic; the diagram highlights 
 |-------|------|------|
 | `photon-leptos` | Client hooks, `synced` re-export, server re-exports | [docs.rs/photon-leptos](https://docs.rs/photon-leptos) |
 | `photon-axum` | Axum WS routes, inventory auto-discovery, `synced_ws_handler` | [docs.rs/photon-axum](https://docs.rs/photon-axum) |
-| `photon-leptos-macros` | Proc macro `#[photon_leptos::synced]` | [docs.rs/photon-leptos-macros](https://docs.rs/photon-leptos-macros) |
+| `photon-leptos-macros` | Proc macros `#[photon_leptos::synced]`, `#[subscribe_gate]`, `#[delivery_gate]` | [docs.rs/photon-leptos-macros](https://docs.rs/photon-leptos-macros) |
 
 ## Documentation
 
@@ -107,6 +120,7 @@ Client-initiated writes can also publish the same topic; the diagram highlights 
 - **Architecture and API** — [docs.rs/photon-leptos](https://docs.rs/photon-leptos) (primary reference)
 - **Axum boot** — [`photon-axum/README.md`](photon-axum/README.md) · [docs.rs/photon-axum](https://docs.rs/photon-axum) · `ws_router` · `HasPhoton` on your app state
 - **Macro reference** — [docs.rs/photon-leptos-macros](https://docs.rs/photon-leptos-macros)
+- **Design decisions** — [`docs/adr/`](docs/adr/) ([ADR-001: per-subscriber gates](docs/adr/001-gated-live-updates.md))
 
 ## Getting started
 
@@ -140,6 +154,7 @@ cargo leptos watch --split --project quickstart-refetch   # http://127.0.0.1:302
 | Example | When you'd open it | Success signal |
 |---------|-------------------|----------------|
 | [`quickstart-refetch`](examples/quickstart-refetch/) | First demo — mem + WS refetch, auth/key, status/close | Increment updates; Status `Open` |
+| [`quickstart-gated`](examples/quickstart-gated/) | Delivery gate: two users on one topic | Only the recipient's tab updates |
 | [`secure-refetch-host`](examples/secure-refetch-host/) | Origin allowlist + session extractor | Sign in → scoped Increment syncs |
 | [`replace-and-append-demo`](examples/replace-and-append-demo/) | Replace / Append strategies | Snapshot / list update from payload |
 | [`brokered-live-ui`](examples/brokered-live-ui/) | NATS-backed Photon under Leptos | Counter updates; skips if no `PHOTON_NATS_URL` |
@@ -148,11 +163,21 @@ cargo leptos watch --split --project quickstart-refetch   # http://127.0.0.1:302
 
 **Why does `#[photon::synced]` fail to compile?** The **photon** crate compile-errors that macro by design. Use `#[photon_leptos::synced]` from this repo (re-exported as `photon_leptos::synced`).
 
-**How does `auth = "user"` work?** The macro registers a user-scoped route. Your host passes a concrete auth type at `ws_router::<AppState, YourAuth>` that implements `PhotonUserExtractor` and `FromRequestParts<S>`.
+**How does `auth = "user"` work?** The socket must be signed in and carries the user's actor. Your host passes a concrete auth type at `ws_router::<AppState, YourAuth>` that implements `PhotonUserExtractor` (`user_key()` and `actor()`) and `FromRequestParts<S>`. The client subscribes to the whole topic or to a key it picks, and the topic's delivery gate decides, per event and per socket, what reaches the browser.
+
+**I want a per-user inbox (notifications).** Use `auth = "user", key = "self"`. The key is forced to the signed-in user's id; a different `?key=` gets 403 and a signed-out request 401. No gate needed. This is what `auth = "user"` meant before gates existed.
+
+**My existing `auth = "user"` route stopped mounting.** Add `key = "self"` to keep the old behaviour, or register a `#[photon_leptos::delivery_gate]` for its topic. Routes without either fail at boot on purpose, so a socket never sees more than intended.
+
+**How do I let a page see changes to records the viewer can read?** `auth = "user"` route plus a `#[delivery_gate(topic = "…")]` that asks your permission layer whether the actor can read the record in `event.topic_key`. Publish with `publish_on_as(&photon, &actor)` so the event says who made the change. See [`examples/quickstart-gated`](examples/quickstart-gated/).
+
+**How do I gate a room or an admin feed?** A `#[subscribe_gate]` runs once at upgrade with the requested key: check room membership, or that the actor holds the admin permission. Pair it with a delivery gate (allow-all is fine when membership is the whole rule).
 
 **What does `auth = "none"` mean?** Unauthenticated. Clients may omit `?key=` (broadcast) or supply an optional client-selected key for partition scoping. Override `HasPhoton::allow_ws_origin` and bound keys/connections in production.
 
 **How do I observe WebSocket status?** Use `subscribe_ws`’s `PhotonWsHandle` (`status`, `last_error`, `close()`), or `use_topic_subscription` which surfaces the same fields on `PhotonSubscription`.
+
+**Several resources on one page each open a socket.** Call `provide_photon_subscription(path, key_signal)` once near the top of the page and `use_photon_subscription()` below; every resource keys off the same `trigger`. When `key_signal` changes the socket reconnects, and each reconnect bumps `trigger` once so nothing is missed.
 
 **Why did Replace fall back to refetch?** The event JSON must match the success value type. For `Result<Counter, ServerFnError>`, publish a serialized `Counter`, not a serialized `Result`. The macro selects `synced_resource_replace_result` automatically for `Result` return types.
 

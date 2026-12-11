@@ -14,4 +14,7 @@ ignore = [
     "RUSTSEC-2026-0104",
     "RUSTSEC-2024-0436",
     "RUSTSEC-2026-0173",
+    # curve25519-dalek 4.1.3 AVX-512 bug via jsonwebtoken -> ed25519-dalek; no fixed 4.x
+    # release; temporary, tracked as security:RUSTSEC-2026-0620.
+    "RUSTSEC-2026-0620",
 ]
