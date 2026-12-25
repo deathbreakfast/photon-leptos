@@ -71,6 +71,16 @@ cd e2e/tests && npm ci && npx playwright install --with-deps
 cargo leptos end-to-end --project photon-leptos-e2e   # from workspace root
 ```
 
+### Parallel lanes
+
+`e2e/tests/run-lanes.sh` builds the demo once, starts one server per lane on its own port (3101, 3102, ...) and splits the suite across them. Its settings, including the transport key, are in `lanes.conf` beside it. It runs the chromium project only (`E2E_PROJECTS=chromium`); set `E2E_PROJECTS` yourself to pick projects in a plain `npx playwright test` run. Results land in `e2e/tests/lanes-out/<stamp>/`.
+
+```bash
+cd e2e/tests
+./run-lanes.sh                                  # full run, four lanes
+./run-lanes.sh --no-build -g "second tab" --project chromium   # one server, matching tests only
+```
+
 ## Playwright specs
 
 | File | Coverage |
